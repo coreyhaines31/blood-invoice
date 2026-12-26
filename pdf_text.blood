@@ -115,7 +115,7 @@ priv fn wrap_paragraph(para: [u8], font: Font, size: u64, max_width: u64, mut li
                     for b in word {
                         line.push(b)
                         if text_width(line, font, size) > max_width && line.len() > 1 {
-                            let _ = try line.pop()
+                            line.truncate(line.len() - 1)
                             lines.push(std.mem.replace(mut line, [b]))
                         }
                     }

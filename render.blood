@@ -94,8 +94,8 @@ priv fn ensure_room(mut l: Layout, h: u64, table: bool) {
 }
 
 /// Draws a party's name and lines at `x`, returning the y below them.
-priv fn draw_party(mut c: Canvas, x: u64, y: u64, width: u64, name_size: u64, p: Party) -> u64 {
-    let y = y
+priv fn draw_party(mut c: Canvas, x: u64, top: u64, width: u64, name_size: u64, p: Party) -> u64 {
+    let y = top
     for line in wrap(encode_winansi(p.name), .Bold, name_size, width) {
         c.text(x, y, .Bold, name_size, INK, line)
         y -= name_size * 100 + 300
