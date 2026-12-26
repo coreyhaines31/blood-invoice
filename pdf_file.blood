@@ -1,0 +1,180 @@
+/// Drawing onto PDF pages and writing the finished file. Positions and sizes
+/// are hundredths of a point (1/7200 inch), measured from the page's bottom
+/// left corner, so layout math stays in integers.
+namespace invoice
+
+/// One page's content stream.
+pub struct Canvas {
+    ops: std.bytes.Bytes
+}
+
+pub fn Canvas.new() -> Canvas {
+    Canvas { ops: std.bytes.Bytes.new() }
+}
+
+/// Writes `v` hundredths as a PDF number: `12345` is `123.45`, `1200` is `12`.
+pub fn push_num(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64(v / 100)
+    let frac = v % 100
+    if frac != 0 {
+        out.push_byte('.')
+        if frac < 10 { out.push_byte('0') }
+        if frac % 10 == 0 { out.push_u64(frac / 10) } else { out.push_u64(frac) }
+    }
+}
+
+/// Writes `text` as a PDF literal string, escaping delimiters and writing
+/// bytes outside printable ASCII as octal.
+pub fn push_pdf_string(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('(')
+    for b in text {
+        if b == '(' || b == ')' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 32 || b > 126 {
+            out.push_byte('\\')
+            out.push_byte('0' + b / 64)
+            out.push_byte('0' + b / 8 % 8)
+            out.push_byte('0' + b % 8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Text with its baseline starting at (`x`, `y`). `gray` is a PDF gray level
+/// such as `"0"` (black) or `"0.4"`.
+pub fn Canvas.text(mut c: Canvas, x: u64, y: u64, font: Font, size: u64, gray: str, text: [u8]) {
+    if text.is_empty() { return }
+    c.ops.push_str(if font == .Bold { "BT /F2 " } else { "BT /F1 " })
+    c.ops.push_u64(size)
+    c.ops.push_str(" Tf $gray g 1 0 0 1 ")
+    push_num(mut c.ops, x)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, y)
+    c.ops.push_str(" Tm ")
+    push_pdf_string(mut c.ops, text)
+    c.ops.push_str(" Tj ET\n")
+}
+
+/// Text whose right edge ends at `right`.
+pub fn Canvas.text_right(mut c: Canvas, right: u64, y: u64, font: Font, size: u64, gray: str, text: [u8]) {
+    let w = text_width(text, font, size)
+    let x = if w > right { 0 } else { right - w }
+    c.text(x, y, font, size, gray, text)
+}
+
+/// A horizontal line from `x1` to `x2`.
+pub fn Canvas.rule(mut c: Canvas, x1: u64, x2: u64, y: u64, gray: str, width: u64) {
+    c.ops.push_str("q $gray G ")
+    push_num(mut c.ops, width)
+    c.ops.push_str(" w ")
+    push_num(mut c.ops, x1)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, y)
+    c.ops.push_str(" m ")
+    push_num(mut c.ops, x2)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, y)
+    c.ops.push_str(" l S Q\n")
+}
+
+/// A filled rectangle with its bottom left corner at (`x`, `y`).
+pub fn Canvas.fill_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, gray: str) {
+    c.ops.push_str("q $gray g ")
+    push_num(mut c.ops, x)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, y)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, w)
+    c.ops.push_byte(' ')
+    push_num(mut c.ops, h)
+    c.ops.push_str(" re f Q\n")
+}
+
+priv fn begin_obj(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, num: u64) {
+    offsets.push(out.len())
+    out.push_u64(num)
+    out.push_str(" 0 obj\n")
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    for _ in s.len()..width { out.push_byte('0') }
+    out.push_str(s)
+}
+
+/// Assembles a PDF 1.4 file from page content streams. Objects 1 to 5 are
+/// the catalog, page tree, both fonts and the document info; each page then
+/// takes two objects, the page and its content stream. The output depends
+/// only on the arguments, so the same invoice always gives the same bytes.
+pub fn build_pdf(pages: [Canvas], width: u64, height: u64, title: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    out.push_str("%PDF-1.4\n%")
+    // A comment with bytes above 127 tells transfer tools the file is binary.
+    out.push_bytes([0xE2u8, 0xE3, 0xCF, 0xD3])
+    out.push_byte('\n')
+
+    begin_obj(mut out, mut offsets, 1)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    begin_obj(mut out, mut offsets, 2)
+    out.push_str("<< /Type /Pages /Kids [")
+    for i in 0..pages.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_u64(6 + 2 * i)
+        out.push_str(" 0 R")
+    }
+    out.push_str("] /Count ")
+    out.push_u64(pages.len())
+    out.push_str(" >>\nendobj\n")
+
+    begin_obj(mut out, mut offsets, 3)
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+    begin_obj(mut out, mut offsets, 4)
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    begin_obj(mut out, mut offsets, 5)
+    out.push_str("<< /Title ")
+    push_pdf_string(mut out, title)
+    out.push_str(" /Producer (blood-invoice) >>\nendobj\n")
+
+    for i in 0..pages.len() {
+        let page_num = 6 + 2 * i
+        begin_obj(mut out, mut offsets, page_num)
+        out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        push_num(mut out, width)
+        out.push_byte(' ')
+        push_num(mut out, height)
+        out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
+        out.push_u64(page_num + 1)
+        out.push_str(" 0 R >>\nendobj\n")
+
+        let ops = pages[i].ops.view_of()
+        begin_obj(mut out, mut offsets, page_num + 1)
+        out.push_str("<< /Length ")
+        out.push_u64(ops.len())
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(ops)
+        out.push_str("\nendstream\nendobj\n")
+    }
+
+    // Each cross-reference entry is exactly 20 bytes, as the format requires.
+    let xref_at = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(offsets.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for off in offsets {
+        push_padded(mut out, off, 10)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(offsets.len() + 1)
+    out.push_str(" /Root 1 0 R /Info 5 0 R >>\nstartxref\n")
+    out.push_u64(xref_at)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
