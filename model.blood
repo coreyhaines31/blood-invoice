@@ -49,6 +49,8 @@ pub struct Invoice {
 const MAX_ITEMS: u64 = 1000
 const MAX_TEXT: u64 = 2000
 const MAX_QUANTITY: u64 = 1_000_000_000_000
+/// Short fields sit in fixed spots on the page.
+const MAX_SHORT: u64 = 40
 
 /// Reads, validates and totals an invoice from JSON bytes.
 pub fn parse_invoice(src: [u8]) -> Invoice fails { InvalidInput } {
@@ -82,6 +84,13 @@ priv fn expect_kind(c: std.json.Cursor, want: std.json.Kind, path: str) fails { 
     if got != want {
         fail refuse(path, "must be ${kind_name(want)}, found ${kind_name(got)}")
     }
+}
+
+/// A required string field of at most `MAX_SHORT` bytes.
+priv fn read_short(c: std.json.Cursor, path: str) -> str fails { InvalidInput, std.json.Bad } {
+    let s = read_text(c, path, true)?
+    if s.len() > MAX_SHORT { fail refuse(path, "is longer than $MAX_SHORT bytes") }
+    s
 }
 
 /// A string field: trimmed, at most `MAX_TEXT` bytes, and non-empty when `required`.
@@ -245,7 +254,7 @@ priv fn read_tax(c: std.json.Cursor, path: str) -> Tax fails { InvalidInput, std
         let p = join_path(path, key)
         note_key(mut seen, key, p)?
         if key == "label" {
-            label = read_text(f.value, p, true)?
+            label = read_short(f.value, p)?
         } else if key == "rate" {
             let r = parse_decimal(read_number_text(f.value, p)?, RATE_DIGITS, p)?
             if r > 100 * pow10(RATE_DIGITS) { fail refuse(p, "must be a percentage from 0 to 100") }
@@ -279,7 +288,7 @@ priv fn read_invoice(src: [u8]) -> Invoice fails { InvalidInput, std.json.Bad } 
         let p = key.clone()
         note_key(mut seen, key, p)?
         if key == "invoice_number" {
-            number = .Some(read_text(f.value, p, true)?)
+            number = .Some(read_short(f.value, p)?)
         } else if key == "issue_date" {
             let d = read_text(f.value, p, true)?
             check_date(d, p)?
