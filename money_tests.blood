@@ -1,0 +1,50 @@
+namespace invoice
+
+test "decimals parse exactly into minor units" {
+    assert parse_decimal("12", 2, "p")? == 1200
+    assert parse_decimal("12.5", 2, "p")? == 1250
+    assert parse_decimal("0.07", 2, "p")? == 7
+    assert parse_decimal("1.125", 3, "p")? == 1125
+    assert parse_decimal("1000", 0, "p")? == 1000
+}
+
+test "decimals with extra places or odd syntax are refused" {
+    assert (try parse_decimal("0.125", 2, "p")).is_err()
+    assert (try parse_decimal("5.5", 0, "p")).is_err()
+    assert (try parse_decimal("-1", 2, "p")).is_err()
+    assert (try parse_decimal("1e3", 2, "p")).is_err()
+    assert (try parse_decimal(".5", 2, "p")).is_err()
+    assert (try parse_decimal("5.", 2, "p")).is_err()
+    assert (try parse_decimal("1.2.3", 2, "p")).is_err()
+    assert (try parse_decimal("", 2, "p")).is_err()
+    assert (try parse_decimal("9999999999999999", 2, "p")).is_err()
+}
+
+test "refusals name the field" {
+    let msg = try { parse_decimal("abc", 2, "items[0].unit_price")?; "" } catch {
+        e => e.format(),
+    }
+    assert msg.starts_with("items[0].unit_price: ")
+}
+
+test "rounding is half up on the exact product" {
+    // 1.5 x 0.33 = 0.495 -> 0.50
+    assert mul_div_round(1500, 33, 1000, "p")? == 50
+    // 1.4 x 0.33 = 0.462 -> 0.46
+    assert mul_div_round(1400, 33, 1000, "p")? == 46
+    assert (try mul_div_round(std.u64.MAX, 2, 1, "p")).is_err()
+}
+
+test "amounts format with separators and currency digits" {
+    assert format_fixed(0, 2) == "0.00"
+    assert format_fixed(5, 2) == "0.05"
+    assert format_fixed(123456789, 2) == "1,234,567.89"
+    assert format_fixed(100000, 0) == "100,000"
+    assert format_fixed(1500, 3) == "1.500"
+    assert format_trimmed(1500, 3) == "1.5"
+    assert format_trimmed(2000, 3) == "2"
+    assert format_trimmed(125, 3) == "0.125"
+    assert format_money(1234550, "USD") == "USD 12,345.50"
+    assert format_money(1200, "JPY") == "JPY 1,200"
+    assert format_money(1500, "KWD") == "KWD 1.500"
+}

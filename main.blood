@@ -1,0 +1,93 @@
+/// The `blood-invoice` command: read invoice JSON, write a PDF.
+namespace invoice
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_INVALID: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_IO: u8 = 3
+
+const USAGE: str = """
+    usage: blood-invoice INPUT.json OUTPUT.pdf
+           blood-invoice --check INPUT.json
+
+    Reads an invoice from INPUT.json and writes it as a PDF to OUTPUT.pdf.
+    --check validates the invoice and prints its totals without writing a file.
+
+    Exit status: 0 success, 1 invalid invoice, 2 usage error, 3 file error.
+    """
+
+priv fn io_message(e: std.sys.IoError, doing: str) -> str {
+    let why = match e.kind {
+        .NotFound => "no such file",
+        .Denied => "permission denied",
+        .NotPermitted => "permission denied",
+        .IsDir => "is a directory",
+        .NotDir => "a parent is not a directory",
+        _ => "I/O error",
+    }
+    "error: cannot $doing ${e.path}: $why"
+}
+
+priv fn summary(inv: Invoice) -> str {
+    let n = inv.lines.len()
+    let items = if n == 1 { "1 item" } else { "$n items" }
+    let s = "invoice ${inv.number}: $items, subtotal ${format_money(inv.subtotal, inv.currency)}"
+    if inv.tax.is_some() { s.push(", tax ${format_money(inv.tax_amount, inv.currency)}") }
+    s.push(", total ${format_money(inv.total, inv.currency)}")
+    s
+}
+
+/// Prints `text` to stdout, returning the exit status: `EXIT_IO` when stdout
+/// can't be written, such as a closed pipe.
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return EXIT_IO,
+    }
+    EXIT_OK
+}
+
+/// Runs the command with `args` (not including the program name) and returns
+/// its exit status.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        return say(USAGE)
+    }
+    let check_only = args.len() == 2 && args[0] == "--check"
+    if args.len() != 2 || (!check_only && args[0].starts_with("-")) {
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return EXIT_USAGE
+    }
+    let input = if check_only { args[1].clone() } else { args[0].clone() }
+    if !check_only && args[0] == args[1] {
+        std.sys.Stdio.eprintln("error: the output file must not be the input file")
+        return EXIT_USAGE
+    }
+    let src = try { std.sys.Fs.read(input)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(io_message(e, "read"))
+            return EXIT_IO
+        },
+    }
+    let inv = try { parse_invoice(src)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $input: ${e.format()}")
+            return EXIT_INVALID
+        },
+    }
+    if !check_only {
+        let output = args[1].clone()
+        let pdf = render_pdf(inv)
+        try { std.sys.Fs.write_atomic(output, pdf)? } catch {
+            e => {
+                std.sys.Stdio.eprintln(io_message(e, "write"))
+                return EXIT_IO
+            },
+        }
+        return say("wrote $output\n${summary(inv)}\n")
+    }
+    say("${summary(inv)}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    run(std.os.args())
+}

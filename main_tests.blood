@@ -1,0 +1,63 @@
+namespace invoice
+
+const SMALL_INVOICE: str = """
+    {
+      "invoice_number": "T-1",
+      "issue_date": "2026-01-01",
+      "due_date": "2026-01-31",
+      "currency": "USD",
+      "seller": { "name": "Seller" },
+      "buyer": { "name": "Buyer" },
+      "items": [{ "description": "Widget", "quantity": 3, "unit_price": "0.99" }],
+      "tax": { "rate": 10 }
+    }
+    """
+
+test "a valid invoice is written as a PDF and its totals printed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("in.json", SMALL_INVOICE)?
+        assert run(["in.json", "out.pdf"]) == EXIT_OK
+        let pdf = std.sys.Fs.read("out.pdf")?
+        assert pdf[0..5].eq(std.bytes.of_str("%PDF-"))
+        // 3 x 0.99 = 2.97; 10% tax = 0.297 -> 0.30; total 3.27
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "wrote out.pdf\ninvoice T-1: 1 item, subtotal USD 2.97, tax USD 0.30, total USD 3.27\n"
+    }
+}
+
+test "check prints totals without writing a file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("in.json", SMALL_INVOICE)?
+        assert run(["--check", "in.json"]) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("total USD 3.27")
+        assert std.sys.Fs.list(".")?.len() == 1
+    }
+}
+
+test "invalid input exits 1 and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("bad.json", SMALL_INVOICE.replace("\"quantity\": 3", "\"quantity\": -3"))?
+        assert run(["bad.json", "out.pdf"]) == EXIT_INVALID
+        assert !std.sys.Fs.exists("out.pdf")?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("error: bad.json: items[0].quantity: ")
+    }
+}
+
+test "usage errors exit 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run([]) == EXIT_USAGE
+        assert run(["only.json"]) == EXIT_USAGE
+        assert run(["a.json", "b.pdf", "c"]) == EXIT_USAGE
+        assert run(["--bogus", "x"]) == EXIT_USAGE
+        assert run(["same.json", "same.json"]) == EXIT_USAGE
+        assert run(["--help"]) == EXIT_OK
+    }
+}
+
+test "a missing input file exits 3" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["missing.json", "out.pdf"]) == EXIT_IO
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: cannot read missing.json: no such file\n"
+    }
+}

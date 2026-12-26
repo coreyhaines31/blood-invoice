@@ -1,0 +1,367 @@
+/// The invoice document: reading it from JSON, refusing anything that would
+/// print a wrong or ambiguous invoice, and calculating its totals.
+namespace invoice
+
+pub struct Party {
+    name: str
+    /// Address lines, then email, phone and tax ID when given.
+    lines: Vec<str>
+}
+
+pub struct Line {
+    description: str
+    /// Thousandths of a unit (`QTY_DIGITS`).
+    quantity: u64
+    /// Minor currency units.
+    unit_price: u64
+    /// `quantity * unit_price`, rounded half up to a minor unit.
+    amount: u64
+}
+
+pub struct Tax {
+    label: str
+    /// Thousandths of a percent (`RATE_DIGITS`): 8.25% is 8250.
+    rate: u64
+}
+
+@derive(Copy, Eq)
+pub enum PageSize {
+    Letter
+    A4
+}
+
+pub struct Invoice {
+    number: str
+    issue_date: str
+    due_date: str
+    currency: str
+    seller: Party
+    buyer: Party
+    lines: Vec<Line>
+    tax: Option<Tax>
+    notes: str
+    page_size: PageSize
+    subtotal: u64
+    tax_amount: u64
+    total: u64
+}
+
+const MAX_ITEMS: u64 = 1000
+const MAX_TEXT: u64 = 2000
+const MAX_QUANTITY: u64 = 1_000_000_000_000
+/// Short fields sit in fixed spots on the page.
+const MAX_SHORT: u64 = 40
+
+/// Reads, validates and totals an invoice from JSON bytes.
+pub fn parse_invoice(src: [u8]) -> Invoice fails { InvalidInput } {
+    try { read_invoice(src)? } catch {
+        InvalidInput { path, msg } => fail InvalidInput { path, msg },
+        e => fail InvalidInput { path: "", msg: "invalid JSON: ${e.format_in(src)}" },
+    }
+}
+
+priv fn refuse(path: str, msg: str) -> InvalidInput {
+    InvalidInput { path: path.clone(), msg: msg.clone() }
+}
+
+priv fn join_path(base: str, key: str) -> str {
+    if base.is_empty() { key.clone() } else { "$base.$key" }
+}
+
+priv fn kind_name(k: std.json.Kind) -> str {
+    match k {
+        .Null => "null",
+        .Bool => "a boolean",
+        .Number => "a number",
+        .Str => "a string",
+        .Array => "an array",
+        .Object => "an object",
+    }
+}
+
+priv fn expect_kind(c: std.json.Cursor, want: std.json.Kind, path: str) fails { InvalidInput, std.json.Bad } {
+    let got = c.kind()?
+    if got != want {
+        fail refuse(path, "must be ${kind_name(want)}, found ${kind_name(got)}")
+    }
+}
+
+/// A required string field of at most `MAX_SHORT` bytes.
+priv fn read_short(c: std.json.Cursor, path: str) -> str fails { InvalidInput, std.json.Bad } {
+    let s = read_text(c, path, true)?
+    if s.len() > MAX_SHORT { fail refuse(path, "is longer than $MAX_SHORT bytes") }
+    s
+}
+
+/// A string field: trimmed, at most `MAX_TEXT` bytes, and non-empty when `required`.
+priv fn read_text(c: std.json.Cursor, path: str, required: bool) -> str fails { InvalidInput, std.json.Bad } {
+    expect_kind(c, .Str, path)?
+    let s = c.as_str()?.trim()
+    if required && s.is_empty() { fail refuse(path, "must not be empty") }
+    if s.len() > MAX_TEXT { fail refuse(path, "is longer than $MAX_TEXT bytes") }
+    s
+}
+
+/// A number written as a JSON number (`12.5`) or a string (`"12.50"`), kept as
+/// its exact digits.
+priv fn read_number_text(c: std.json.Cursor, path: str) -> str fails { InvalidInput, std.json.Bad } {
+    let k = c.kind()?
+    if k == .Number { return std.text.from_utf8_lossy(c.raw()?) }
+    if k == .Str { return c.as_str()?.trim() }
+    fail refuse(path, "must be a number, found ${kind_name(k)}")
+}
+
+/// Refuses repeated keys, so `{"total": 1, "total": 2}` can't pick one silently.
+priv fn note_key(mut seen: Set<str>, key: str, path: str) fails { InvalidInput } {
+    if !seen.insert(key.clone()) { fail refuse(path, "appears more than once") }
+}
+
+priv fn unknown_key(path: str) -> InvalidInput {
+    refuse(path, "is not a known field")
+}
+
+priv fn is_leap(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn digit_at(s: str, i: u64) -> Option<u64> {
+    let b = s.byte(i)
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None }
+}
+
+/// Checks a calendar date written `YYYY-MM-DD`.
+pub fn check_date(s: str, path: str) fails { InvalidInput } {
+    let bad = refuse(path, "\"$s\" is not a date in YYYY-MM-DD form")
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { fail bad }
+    let n: Vec<u64> = []
+    for i in [0u64, 1, 2, 3, 5, 6, 8, 9] {
+        let .Some(d) = digit_at(s, i) else { fail bad }
+        n.push(d)
+    }
+    let year = n[0] * 1000 + n[1] * 100 + n[2] * 10 + n[3]
+    let month = n[4] * 10 + n[5]
+    let day = n[6] * 10 + n[7]
+    if year < 1 || month < 1 || month > 12 || day < 1 { fail bad }
+    let days: u64 = if month == 2 {
+        if is_leap(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day > days { fail refuse(path, "\"$s\" is not a real date") }
+}
+
+/// `address` may be one string with line breaks or an array of strings.
+priv fn read_address(c: std.json.Cursor, path: str, mut lines: Vec<str>) fails { InvalidInput, std.json.Bad } {
+    let k = c.kind()?
+    if k == .Str {
+        for part in read_text(c, path, false)?.split("\n") {
+            let t = part.trim()
+            if !t.is_empty() { lines.push(t) }
+        }
+        return
+    }
+    if k != .Array { fail refuse(path, "must be a string or an array of strings") }
+    let arr = c
+    let i: u64 = 0
+    while arr.next_elem()? is .Some(e) {
+        let t = read_text(e, "$path[$i]", false)?
+        if !t.is_empty() { lines.push(t) }
+        i += 1
+    }
+}
+
+priv fn read_party(c: std.json.Cursor, path: str) -> Party fails { InvalidInput, std.json.Bad } {
+    expect_kind(c, .Object, path)?
+    let seen: Set<str> = Set.new()
+    let name: Option<str> = .None
+    let address: Vec<str> = []
+    let email = ""
+    let phone = ""
+    let tax_id = ""
+    let obj = c
+    while obj.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let p = join_path(path, key)
+        note_key(mut seen, key, p)?
+        if key == "name" {
+            name = .Some(read_text(f.value, p, true)?)
+        } else if key == "address" {
+            read_address(f.value, p, mut address)?
+        } else if key == "email" {
+            email = read_text(f.value, p, false)?
+        } else if key == "phone" {
+            phone = read_text(f.value, p, false)?
+        } else if key == "tax_id" {
+            tax_id = read_text(f.value, p, false)?
+        } else {
+            fail unknown_key(p)
+        }
+    }
+    let .Some(n) = name else { fail refuse(join_path(path, "name"), "is required") }
+    let lines = address
+    if !email.is_empty() { lines.push(email) }
+    if !phone.is_empty() { lines.push(phone) }
+    if !tax_id.is_empty() { lines.push("Tax ID: $tax_id") }
+    Party { name: n, lines }
+}
+
+priv fn read_line(c: std.json.Cursor, path: str) -> Line fails { InvalidInput, std.json.Bad } {
+    expect_kind(c, .Object, path)?
+    let seen: Set<str> = Set.new()
+    let description: Option<str> = .None
+    let quantity: Option<u64> = .None
+    let unit_price: Option<u64> = .None
+    let obj = c
+    while obj.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let p = join_path(path, key)
+        note_key(mut seen, key, p)?
+        if key == "description" {
+            description = .Some(read_text(f.value, p, true)?)
+        } else if key == "quantity" {
+            let q = parse_decimal(read_number_text(f.value, p)?, QTY_DIGITS, p)?
+            if q == 0 { fail refuse(p, "must be greater than zero") }
+            if q > MAX_QUANTITY { fail refuse(p, "is too large") }
+            quantity = .Some(q)
+        } else if key == "unit_price" {
+            // Digits depend on the currency, which may come later in the file,
+            // so keep the text and parse it in `finish_line`.
+            unit_price = .Some(0)
+        } else {
+            fail unknown_key(p)
+        }
+    }
+    let .Some(d) = description else { fail refuse(join_path(path, "description"), "is required") }
+    let .Some(q) = quantity else { fail refuse(join_path(path, "quantity"), "is required") }
+    if unit_price.is_none() { fail refuse(join_path(path, "unit_price"), "is required") }
+    Line { description: d, quantity: q, unit_price: 0, amount: 0 }
+}
+
+/// Parses an item's `unit_price` in the invoice currency and fills in its amount.
+priv fn finish_line(c: std.json.Cursor, path: str, digits: u64, mut line: Line) fails { InvalidInput, std.json.Bad } {
+    let p = join_path(path, "unit_price")
+    let price = parse_decimal(read_number_text(c.field("unit_price")?, p)?, digits, p)?
+    line.unit_price = price
+    line.amount = mul_div_round(line.quantity, price, pow10(QTY_DIGITS), path)?
+}
+
+priv fn read_tax(c: std.json.Cursor, path: str) -> Tax fails { InvalidInput, std.json.Bad } {
+    expect_kind(c, .Object, path)?
+    let seen: Set<str> = Set.new()
+    let label = "Tax"
+    let rate: Option<u64> = .None
+    let obj = c
+    while obj.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let p = join_path(path, key)
+        note_key(mut seen, key, p)?
+        if key == "label" {
+            label = read_short(f.value, p)?
+        } else if key == "rate" {
+            let r = parse_decimal(read_number_text(f.value, p)?, RATE_DIGITS, p)?
+            if r > 100 * pow10(RATE_DIGITS) { fail refuse(p, "must be a percentage from 0 to 100") }
+            rate = .Some(r)
+        } else {
+            fail unknown_key(p)
+        }
+    }
+    let .Some(r) = rate else { fail refuse(join_path(path, "rate"), "is required") }
+    Tax { label, rate: r }
+}
+
+priv fn read_invoice(src: [u8]) -> Invoice fails { InvalidInput, std.json.Bad } {
+    let root = std.json.Cursor.new(src)
+    expect_kind(root, .Object, "the invoice")?
+    let seen: Set<str> = Set.new()
+    let number: Option<str> = .None
+    let issue_date: Option<str> = .None
+    let due_date: Option<str> = .None
+    let currency: Option<str> = .None
+    let seller: Option<Party> = .None
+    let buyer: Option<Party> = .None
+    let items: Option<std.json.Cursor> = .None
+    let lines: Vec<Line> = []
+    let tax: Option<Tax> = .None
+    let notes = ""
+    let page_size: PageSize = .Letter
+    let obj = root
+    while obj.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let p = key.clone()
+        note_key(mut seen, key, p)?
+        if key == "invoice_number" {
+            number = .Some(read_short(f.value, p)?)
+        } else if key == "issue_date" {
+            let d = read_text(f.value, p, true)?
+            check_date(d, p)?
+            issue_date = .Some(d)
+        } else if key == "due_date" {
+            let d = read_text(f.value, p, true)?
+            check_date(d, p)?
+            due_date = .Some(d)
+        } else if key == "currency" {
+            let code = read_text(f.value, p, true)?
+            let ok = code.len() == 3
+            for i in 0..code.len() {
+                let b = code.byte(i)
+                if b < 'A' || b > 'Z' { ok = false }
+            }
+            if !ok { fail refuse(p, "\"$code\" is not a three-letter ISO 4217 code such as USD") }
+            currency = .Some(code)
+        } else if key == "seller" {
+            seller = .Some(read_party(f.value, p)?)
+        } else if key == "buyer" {
+            buyer = .Some(read_party(f.value, p)?)
+        } else if key == "items" {
+            expect_kind(f.value, .Array, p)?
+            let arr = f.value
+            let i: u64 = 0
+            while arr.next_elem()? is .Some(e) {
+                if i >= MAX_ITEMS { fail refuse(p, "has more than $MAX_ITEMS items") }
+                lines.push(read_line(e, "items[$i]")?)
+                i += 1
+            }
+            if i == 0 { fail refuse(p, "must list at least one item") }
+            items = .Some(f.value)
+        } else if key == "tax" {
+            if f.value.kind()? != .Null { tax = .Some(read_tax(f.value, p)?) }
+        } else if key == "notes" {
+            if f.value.kind()? != .Null { notes = read_text(f.value, p, false)? }
+        } else if key == "page_size" {
+            let s = read_text(f.value, p, true)?
+            if s == "Letter" || s == "letter" {
+                page_size = .Letter
+            } else if s == "A4" || s == "a4" {
+                page_size = .A4
+            } else {
+                fail refuse(p, "must be \"Letter\" or \"A4\"")
+            }
+        } else {
+            fail unknown_key(p)
+        }
+    }
+    let .Some(number) = number else { fail refuse("invoice_number", "is required") }
+    let .Some(issue_date) = issue_date else { fail refuse("issue_date", "is required") }
+    let .Some(due_date) = due_date else { fail refuse("due_date", "is required") }
+    let .Some(currency) = currency else { fail refuse("currency", "is required") }
+    let .Some(seller) = seller else { fail refuse("seller", "is required") }
+    let .Some(buyer) = buyer else { fail refuse("buyer", "is required") }
+    let .Some(items) = items else { fail refuse("items", "is required") }
+    if due_date < issue_date { fail refuse("due_date", "is before issue_date") }
+
+    let digits = currency_digits(currency)
+    let subtotal: u64 = 0
+    let arr = items
+    let i: u64 = 0
+    while arr.next_elem()? is .Some(e) {
+        finish_line(e, "items[$i]", digits, mut lines[i])?
+        subtotal = checked_sum(subtotal, lines[i].amount, "items")?
+        i += 1
+    }
+    let tax_amount: u64 = if tax is .Some(t) {
+        mul_div_round(subtotal, t.rate, 100 * pow10(RATE_DIGITS), "tax")?
+    } else { 0 }
+    let total = checked_sum(subtotal, tax_amount, "total")?
+    Invoice {
+        number, issue_date, due_date, currency, seller, buyer, lines, tax, notes, page_size,
+        subtotal, tax_amount, total,
+    }
+}
