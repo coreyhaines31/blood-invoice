@@ -1,0 +1,209 @@
+namespace invoice
+
+priv fn render_fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, InvalidInput } {
+    render_pdf(parse_invoice(std.sys.Fs.read(path)?)?)
+}
+
+/// Page count and extracted text, read back with Blood's `pdf` package, which
+/// fails on a broken header, xref table, page tree or content stream.
+priv struct Readback {
+    pages: u64
+    text: str
+}
+
+priv fn read_back(data: [u8]) -> Readback fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let summary = pdf.check_doc(data, mut doc)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let text = std.bytes.Bytes.new()
+    pdf.extract_all_text(data, mut doc, pages.view_of(), mut text)?
+    Readback { pages: summary.pages, text: std.text.from_utf8_lossy(text.view_of()) }
+}
+
+/// Each page's text on its own.
+priv fn page_texts(data: [u8]) -> Vec<str> fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages_strict(data, mut doc)?
+    let out: Vec<str> = []
+    for i in 0..pages.len() {
+        let text = std.bytes.Bytes.new()
+        pdf.extract_all_text(data, mut doc, pages.view_of()[i..i + 1], mut text)?
+        out.push(std.text.from_utf8_lossy(text.view_of()))
+    }
+    out
+}
+
+priv fn find_from(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let n = needle.len()
+    if hay.len() < n { return .None }
+    for i in from..hay.len() - n + 1 {
+        if hay[i..i + n].eq(std.bytes.of_str(needle)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_uint(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i = at
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' {
+        v = v * 10 + (data[i] - '0').to_u64()
+        i += 1
+    }
+    v
+}
+
+/// Follows `startxref` to the table and checks that every in-use entry is the
+/// byte offset of `N 0 obj`. Returns how many objects it checked.
+priv fn check_xref_offsets(data: [u8]) -> u64 {
+    let .Some(sx) = find_from(data, "startxref\n", 0) else { return 0 }
+    let xref_at = read_uint(data, sx + 10)
+    let .Some(table) = find_from(data, "xref\n0 ", xref_at) else { return 0 }
+    if table != xref_at { return 0 }
+    let count = read_uint(data, xref_at + 7)
+    let .Some(nl) = find_from(data, "\n", xref_at + 7) else { return 0 }
+    let first_entry = nl + 1 + 20
+    for n in 1..count {
+        let entry = first_entry + (n - 1) * 20
+        let off = read_uint(data, entry)
+        let want = "$n 0 obj"
+        if !(find_from(data, want, off) is .Some(found) && found == off) { return 0 }
+    }
+    count - 1
+}
+
+test "a basic invoice renders as a valid one-page PDF with its totals" {
+    provide { std.sys.Host } {
+        let data = render_fixture("fixtures/basic.json")?
+        assert data[0..9].eq(std.bytes.of_str("%PDF-1.4\n"))
+        assert data[data.len() - 6..].eq(std.bytes.of_str("%%EOF\n"))
+        let r = read_back(data)?
+        assert r.pages == 1
+        assert r.text.contains("INV-1001")
+        assert r.text.contains("Northwind Studio LLC")
+        assert r.text.contains("Contoso Coffee Co.")
+        assert r.text.contains("Hosting \\(monthly\\)") || r.text.contains("Hosting (monthly)")
+        assert r.text.contains("239.88")
+        assert r.text.contains("1,125.00")
+        assert r.text.contains("USD 3,864.88")
+        assert r.text.contains("Sales tax (8.25%)")
+        assert r.text.contains("USD 318.85")
+        assert r.text.contains("USD 4,183.73")
+        assert r.text.contains("Page 1 of 1")
+    }
+}
+
+test "every xref entry points at its object" {
+    provide { std.sys.Host } {
+        let one = render_fixture("fixtures/basic.json")?
+        // Catalog, pages, two fonts, info, one page and its contents.
+        assert check_xref_offsets(one) == 7
+        let many = render_fixture("fixtures/many_items.json")?
+        assert check_xref_offsets(many) > 7
+    }
+}
+
+test "long item lists continue on more pages" {
+    provide { std.sys.Host } {
+        let r = read_back(render_fixture("fixtures/many_items.json")?)?
+        assert r.pages >= 2
+        assert r.text.contains("Page 1 of ${r.pages}")
+        assert r.text.contains("Page ${r.pages} of ${r.pages}")
+        assert r.text.contains("Invoice INV-LONG-60 (continued)")
+        assert r.text.contains("Line item 1")
+        assert r.text.contains("Line item 59")
+        assert r.text.contains("USD 600.00")
+        assert r.text.contains("USD 630.00")
+    }
+}
+
+test "the notes heading stays on the page with the notes" {
+    provide { std.sys.Host } {
+        let texts = page_texts(render_fixture("fixtures/many_items.json")?)?
+        let found = false
+        for t in texts {
+            if t.contains("NOTES") {
+                found = true
+                assert t.contains("Sixty items")
+            }
+        }
+        assert found
+    }
+}
+
+test "zero decimal currencies and missing tax print correctly" {
+    provide { std.sys.Host } {
+        let jpy = read_back(render_fixture("fixtures/jpy.json")?)?
+        assert jpy.text.contains("33,333")
+        assert jpy.text.contains("JPY 109,999")
+        assert jpy.text.contains("Consumption tax (10%)")
+        let eur = read_back(render_fixture("fixtures/eur_no_tax.json")?)?
+        assert eur.text.contains("EUR 252.38")
+        assert !eur.text.contains("Tax")
+    }
+}
+
+test "different invoices give different files and one invoice gives the same bytes" {
+    provide { std.sys.Host } {
+        let a = render_fixture("fixtures/basic.json")?
+        let a2 = render_fixture("fixtures/basic.json")?
+        let b = render_fixture("fixtures/jpy.json")?
+        let c = render_fixture("fixtures/eur_no_tax.json")?
+        assert a == a2
+        assert a != b
+        assert a != c
+        assert b != c
+    }
+}
+
+test "A4 invoices use an A4 media box" {
+    provide { std.sys.Host } {
+        let eur = render_fixture("fixtures/eur_no_tax.json")?
+        assert find_from(eur, "/MediaBox [0 0 595.28 841.89]", 0).is_some()
+        let usd = render_fixture("fixtures/basic.json")?
+        assert find_from(usd, "/MediaBox [0 0 612 792]", 0).is_some()
+    }
+}
+
+test "text is encoded as WinAnsi and escaped for PDF strings" {
+    let enc = encode_winansi("Müller € “ok” 日")
+    assert enc == [77u8, 0xFC, 108, 108, 101, 114, 32, 0x80, 32, 0x93, 111, 107, 0x94, 32, 63]
+    let out = std.bytes.Bytes.new()
+    push_pdf_string(mut out, [40u8, 41, 92, 0xFC])
+    assert out.to_str()? == "(\\(\\)\\\\\\374)"
+}
+
+test "wrapped lines fit their width and keep every word" {
+    let text = std.bytes.of_str("one two three four five six seven eight nine ten eleven twelve")
+    let max: u64 = 6000
+    let lines = wrap(text, .Regular, 10, max)
+    assert lines.len() > 1
+    let joined: Vec<u8> = []
+    for line in lines {
+        assert text_width(line, .Regular, 10) <= max
+        if !joined.is_empty() { joined.push(32) }
+        joined.append_copy(line)
+    }
+    assert joined == text
+    // A word wider than the column is split rather than overflowing.
+    let long = wrap(std.bytes.of_str("Supercalifragilisticexpialidocious"), .Bold, 10, 5000)
+    assert long.len() > 1
+    for line in long { assert text_width(line, .Bold, 10) <= 5000 }
+    // Line breaks in the input start new lines.
+    assert wrap(std.bytes.of_str("a\nb"), .Regular, 10, max).len() == 2
+}
+
+test "widths come from the Helvetica metrics" {
+    // "Hi" is H (722) + i (222) at 10 pt: 9.44 pt.
+    assert text_width(std.bytes.of_str("Hi"), .Regular, 10) == 944
+    // Bold H (722) + i (278): 10 pt.
+    assert text_width(std.bytes.of_str("Hi"), .Bold, 10) == 1000
+    let out = std.bytes.Bytes.new()
+    push_num(mut out, 12345)
+    out.push_byte(' ')
+    push_num(mut out, 1200)
+    out.push_byte(' ')
+    push_num(mut out, 705)
+    out.push_byte(' ')
+    push_num(mut out, 750)
+    assert out.to_str()? == "123.45 12 7.05 7.5"
+}

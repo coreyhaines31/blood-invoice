@@ -1,0 +1,228 @@
+/// Lays an invoice out on pages. Long item lists and notes continue on new
+/// pages, which repeat the table header, and every page gets a footer with
+/// the invoice number and "Page x of n".
+namespace invoice
+
+const MARGIN: u64 = 5400
+const FOOTER_Y: u64 = 3000
+const BOTTOM: u64 = 7000
+const ROW_LINE: u64 = 1300
+const ROW_PAD: u64 = 1100
+const BODY: u64 = 10
+const SMALL: u64 = 9
+const INK: str = "0.1"
+const MUTED: str = "0.4"
+
+@derive(Copy)
+priv struct Page {
+    width: u64
+    height: u64
+}
+
+priv fn page_dims(size: PageSize) -> Page {
+    match size {
+        .Letter => Page { width: 61200, height: 79200 },
+        .A4 => Page { width: 59528, height: 84189 },
+    }
+}
+
+/// Column positions shared by the table and the totals block.
+@derive(Copy)
+priv struct Columns {
+    left: u64
+    right: u64
+    desc_x: u64
+    desc_width: u64
+    qty_r: u64
+    unit_r: u64
+    amount_r: u64
+}
+
+priv fn columns(p: Page) -> Columns {
+    let left = MARGIN
+    let right = p.width - MARGIN
+    let amount_r = right - 600
+    let unit_r = amount_r - 9600
+    let qty_r = unit_r - 9600
+    let desc_x = left + 600
+    Columns { left, right, desc_x, desc_width: qty_r - 5600 - desc_x, qty_r, unit_r, amount_r }
+}
+
+/// The pages written so far and the vertical position on the last one.
+priv struct Layout {
+    pages: Vec<Canvas>
+    y: u64
+    page: Page
+    cols: Columns
+    number: Vec<u8>
+}
+
+priv fn Layout.top(l: Layout) -> u64 {
+    l.page.height - MARGIN
+}
+
+priv fn draw_table_header(mut l: Layout) {
+    let c = l.cols
+    let y = l.y
+    let last = l.pages.len() - 1
+    l.pages[last].fill_rect(c.left, y - 2000, c.right - c.left, 2000, "0.93")
+    let base = y - 1350
+    l.pages[last].text(c.desc_x, base, .Bold, SMALL, INK, std.bytes.of_str("Description"))
+    l.pages[last].text_right(c.qty_r, base, .Bold, SMALL, INK, std.bytes.of_str("Qty"))
+    l.pages[last].text_right(c.unit_r, base, .Bold, SMALL, INK, std.bytes.of_str("Unit price"))
+    l.pages[last].text_right(c.amount_r, base, .Bold, SMALL, INK, std.bytes.of_str("Amount"))
+    l.y = y - 2000
+}
+
+/// Starts a continuation page with a short heading.
+priv fn new_page(mut l: Layout) {
+    l.pages.push(Canvas.new())
+    let top = l.top()
+    let heading = std.bytes.of_str("Invoice ")
+    heading.append_copy(l.number)
+    heading.append_copy(std.bytes.of_str(" (continued)"))
+    let last = l.pages.len() - 1
+    l.pages[last].text(l.cols.left, top - 1000, .Bold, BODY, INK, heading)
+    l.y = top - 2600
+}
+
+/// Makes room for `h` more height, starting a new page when it doesn't fit.
+priv fn ensure_room(mut l: Layout, h: u64, table: bool) {
+    if l.y >= BOTTOM + h { return }
+    new_page(mut l)
+    if table { draw_table_header(mut l) }
+}
+
+/// Draws a party's name and lines at `x`, returning the y below them.
+priv fn draw_party(mut c: Canvas, x: u64, y: u64, width: u64, name_size: u64, p: Party) -> u64 {
+    let y = y
+    for line in wrap(encode_winansi(p.name), .Bold, name_size, width) {
+        c.text(x, y, .Bold, name_size, INK, line)
+        y -= name_size * 100 + 300
+    }
+    for raw in p.lines {
+        for line in wrap(encode_winansi(raw), .Regular, SMALL, width) {
+            c.text(x, y, .Regular, SMALL, MUTED, line)
+            y -= 1250
+        }
+    }
+    y
+}
+
+priv fn draw_header(mut l: Layout, inv: Invoice) {
+    let c = l.cols
+    let top = l.top()
+    let half = (c.right - c.left) / 2 - 1000
+    let last = l.pages.len() - 1
+    l.pages[last].text_right(c.right, top - 2000, .Bold, 24, INK, std.bytes.of_str("INVOICE"))
+    let meta_y = top - 3800
+    let rows: [(str, str); 3] = [("Invoice number", inv.number.clone()), ("Issue date", inv.issue_date.clone()), ("Due date", inv.due_date.clone())]
+    let y = meta_y
+    for row in rows {
+        let value = encode_winansi(row.1)
+        let vw = text_width(value, .Bold, BODY)
+        l.pages[last].text_right(c.right, y, .Bold, BODY, INK, value)
+        l.pages[last].text_right(c.right - vw - 1000, y, .Regular, BODY, MUTED, std.bytes.of_str(row.0))
+        y -= 1500
+    }
+    let seller_bottom = draw_party(mut l.pages[last], c.left, top - 1400, half, 14, inv.seller)
+    let y = std.num.min(seller_bottom, y) - 1800
+    l.pages[last].text(c.left, y, .Bold, 8, MUTED, std.bytes.of_str("BILL TO"))
+    let after_buyer = draw_party(mut l.pages[last], c.left, y - 1500, half, 11, inv.buyer)
+    l.y = after_buyer - 1600
+}
+
+priv fn draw_line(mut l: Layout, line: Line, currency_digits: u64) {
+    let c = l.cols
+    let desc = wrap(encode_winansi(line.description), .Regular, BODY, c.desc_width)
+    let h = desc.len() * ROW_LINE + ROW_PAD
+    ensure_room(mut l, h, true)
+    let y = l.y
+    let last = l.pages.len() - 1
+    let base = y - 1500
+    for i in 0..desc.len() {
+        l.pages[last].text(c.desc_x, base - i * ROW_LINE, .Regular, BODY, INK, desc[i])
+    }
+    let qty = std.bytes.of_str(format_trimmed(line.quantity, QTY_DIGITS))
+    let unit = std.bytes.of_str(format_fixed(line.unit_price, currency_digits))
+    let amount = std.bytes.of_str(format_fixed(line.amount, currency_digits))
+    l.pages[last].text_right(c.qty_r, base, .Regular, BODY, INK, qty)
+    l.pages[last].text_right(c.unit_r, base, .Regular, BODY, INK, unit)
+    l.pages[last].text_right(c.amount_r, base, .Regular, BODY, INK, amount)
+    l.pages[last].rule(c.left, c.right, y - h, "0.85", 50)
+    l.y = y - h
+}
+
+priv fn draw_totals(mut l: Layout, inv: Invoice) {
+    let c = l.cols
+    let rows: u64 = if inv.tax.is_some() { 3 } else { 2 }
+    ensure_room(mut l, rows * 1700 + 1600, false)
+    let label_x = c.unit_r - 9000
+    let last = l.pages.len() - 1
+    let y = l.y - 1700
+    l.pages[last].text(label_x, y, .Regular, BODY, MUTED, std.bytes.of_str("Subtotal"))
+    l.pages[last].text_right(c.amount_r, y, .Regular, BODY, INK, std.bytes.of_str(format_money(inv.subtotal, inv.currency)))
+    if inv.tax is .Some(t) {
+        y -= 1600
+        let label = "${t.label} (${format_trimmed(t.rate, RATE_DIGITS)}%)"
+        l.pages[last].text(label_x, y, .Regular, BODY, MUTED, encode_winansi(label))
+        l.pages[last].text_right(c.amount_r, y, .Regular, BODY, INK, std.bytes.of_str(format_money(inv.tax_amount, inv.currency)))
+    }
+    y -= 1000
+    l.pages[last].rule(label_x, c.right, y, "0.1", 100)
+    y -= 1700
+    l.pages[last].text(label_x, y, .Bold, 12, INK, std.bytes.of_str("Total due"))
+    l.pages[last].text_right(c.amount_r, y, .Bold, 12, INK, std.bytes.of_str(format_money(inv.total, inv.currency)))
+    l.y = y - 1200
+}
+
+priv fn draw_notes(mut l: Layout, notes: str) {
+    if notes.is_empty() { return }
+    let c = l.cols
+    // Keep the heading with at least the first line of the notes.
+    ensure_room(mut l, 1600 + 1400 + ROW_LINE, false)
+    l.y -= 1600
+    let last = l.pages.len() - 1
+    l.pages[last].text(c.left, l.y, .Bold, SMALL, MUTED, std.bytes.of_str("NOTES"))
+    l.y -= 1400
+    for line in wrap(encode_winansi(notes), .Regular, BODY, c.right - c.left) {
+        ensure_room(mut l, ROW_LINE, false)
+        let last = l.pages.len() - 1
+        l.pages[last].text(c.left, l.y, .Regular, BODY, INK, line)
+        l.y -= ROW_LINE
+    }
+}
+
+priv fn draw_footers(mut l: Layout) {
+    let n = l.pages.len()
+    let c = l.cols
+    for i in 0..n {
+        let label = std.bytes.of_str("Invoice ")
+        label.append_copy(l.number)
+        l.pages[i].text(c.left, FOOTER_Y, .Regular, 8, MUTED, label)
+        l.pages[i].text_right(c.right, FOOTER_Y, .Regular, 8, MUTED, std.bytes.of_str("Page ${i + 1} of $n"))
+    }
+}
+
+/// Renders a validated invoice as the bytes of a PDF file.
+pub fn render_pdf(inv: Invoice) -> Vec<u8> {
+    let page = page_dims(inv.page_size)
+    let l = Layout {
+        pages: [Canvas.new()],
+        y: 0,
+        page,
+        cols: columns(page),
+        number: encode_winansi(inv.number),
+    }
+    l.y = l.top()
+    draw_header(mut l, inv)
+    draw_table_header(mut l)
+    let digits = currency_digits(inv.currency)
+    for line in inv.lines { draw_line(mut l, line, digits) }
+    draw_totals(mut l, inv)
+    draw_notes(mut l, inv.notes)
+    draw_footers(mut l)
+    let title = std.bytes.of_str("Invoice ")
+    title.append_copy(l.number)
+    build_pdf(l.pages, page.width, page.height, title)
+}
