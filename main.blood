@@ -37,12 +37,20 @@ priv fn summary(inv: Invoice) -> str {
     s
 }
 
+/// Prints `text` to stdout, returning the exit status: `EXIT_IO` when stdout
+/// can't be written, such as a closed pipe.
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return EXIT_IO,
+    }
+    EXIT_OK
+}
+
 /// Runs the command with `args` (not including the program name) and returns
 /// its exit status.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(USAGE))
-        return EXIT_OK
+        return say(USAGE)
     }
     let check_only = args.len() == 2 && args[0] == "--check"
     if args.len() != 2 || (!check_only && args[0].starts_with("-")) {
@@ -75,10 +83,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 return EXIT_IO
             },
         }
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("wrote $output\n"))
+        return say("wrote $output\n${summary(inv)}\n")
     }
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${summary(inv)}\n"))
-    EXIT_OK
+    say("${summary(inv)}\n")
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
